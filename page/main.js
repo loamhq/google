@@ -1482,7 +1482,7 @@ export function activate(loam) {
         errors.length > 0
           ? h('p', {
               class: 'gx-fa-subnote',
-              text: `Temporary check issue: ${errors.map(e => stripToolIds(e.label || '')).filter(Boolean).join(', ')}.`,
+              text: `Could not check: ${errors.map(e => stripToolIds(e.label || '')).filter(Boolean).join(', ')}.`,
             })
           : null,
       ),

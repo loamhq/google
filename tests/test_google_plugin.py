@@ -2217,6 +2217,314 @@ class TestGoogleElicitationAndSchemas(unittest.TestCase):
         self.auth.disconnect(account="alex@example.com")
         self.assertFalse(log_path.exists())
 
+    def _setup_drive_only_full_access_handler(
+        self,
+        *,
+        recent_files: list[dict[str, Any]],
+        shared_files: list[dict[str, Any]] | None = None,
+        owner_ne_files: list[dict[str, Any]] | None = None,
+        read_error_mode: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Install a Drive-focused mock handler covering all 4 products for full-access tests."""
+        unreadable_ids = {
+            str(f.get("id"))
+            for lst in (recent_files, shared_files or [], owner_ne_files or [])
+            for f in lst
+            if isinstance(f, dict)
+            and (
+                f.get("trashed") is True
+                or (
+                    str(f.get("mimeType") or "").strip().lower()
+                    and not g_ws.GoogleWorkspaceService._is_drive_mime_readable(str(f.get("mimeType") or ""))
+                )
+            )
+        }
+        folder_or_shortcut_ids = {
+            str(f.get("id"))
+            for lst in (recent_files, shared_files or [], owner_ne_files or [])
+            for f in lst
+            if isinstance(f, dict)
+            and str(f.get("mimeType") or "").strip().lower()
+            in ("application/vnd.google-apps.folder", "application/vnd.google-apps.shortcut")
+        }
+        external_ids = {
+            str(f.get("id"))
+            for lst in (recent_files, shared_files or [], owner_ne_files or [])
+            for f in lst
+            if isinstance(f, dict)
+            and g_ws.GoogleWorkspaceService._is_drive_item_external(f, "alex@example.com")
+        }
+        prompting_tools = {
+            ("drive", "list_recent_files"),
+            ("drive", "search_files"),
+            ("drive", "get_file_metadata"),
+            ("drive", "get_file_permissions"),
+            ("drive", "read_file_content"),
+        }
+        state: dict[str, Any] = {
+            "allowed": set(),
+            "read_fids": [],
+            "meta_fids": [],
+            "copy_fids": [],
+            "rest_deletes": [],
+            "read_error_mode": read_error_mode if read_error_mode is not None else {},
+        }
+        catalog = {
+            "gmail": [
+                {"name": "search_threads", "inputSchema": {"type": "object", "properties": {"query": {"type": "string"}, "pageSize": {"type": "integer"}}}},
+                {"name": "get_thread", "inputSchema": {"type": "object", "properties": {"threadId": {"type": "string"}, "messageFormat": {"type": "string"}}}},
+                {"name": "get_message", "inputSchema": {"type": "object", "properties": {"messageId": {"type": "string"}, "messageFormat": {"type": "string"}}}},
+            ],
+            "calendar": [
+                {"name": "list_calendars", "inputSchema": {"type": "object", "properties": {"pageSize": {"type": "integer"}}}},
+                {"name": "list_events", "inputSchema": {"type": "object", "properties": {"calendarId": {"type": "string"}, "startTime": {"type": "string"}, "endTime": {"type": "string"}, "pageSize": {"type": "integer"}}}},
+                {"name": "search_events", "inputSchema": {"type": "object", "properties": {"query": {"type": "string"}, "pageSize": {"type": "integer"}}}},
+                {"name": "get_event", "inputSchema": {"type": "object", "properties": {"calendarId": {"type": "string"}, "eventId": {"type": "string"}}}},
+                {"name": "create_event", "inputSchema": {"type": "object", "properties": {"calendarId": {"type": "string"}, "summary": {"type": "string"}, "startTime": {"type": "string"}, "endTime": {"type": "string"}}}},
+                {"name": "update_event", "inputSchema": {"type": "object", "properties": {"calendarId": {"type": "string"}, "eventId": {"type": "string"}, "summary": {"type": "string"}}}},
+            ],
+            "drive": [
+                {"name": "list_recent_files", "inputSchema": {"type": "object", "properties": {"pageSize": {"type": "integer"}}}},
+                {"name": "search_files", "inputSchema": {"type": "object", "properties": {"query": {"type": "string"}, "pageSize": {"type": "integer"}}}},
+                {"name": "get_file_metadata", "inputSchema": {"type": "object", "properties": {"fileId": {"type": "string"}}}},
+                {"name": "get_file_permissions", "inputSchema": {"type": "object", "properties": {"fileId": {"type": "string"}}}},
+                {"name": "read_file_content", "inputSchema": {"type": "object", "properties": {"fileId": {"type": "string"}}}},
+                {"name": "create_file", "inputSchema": {"type": "object", "properties": {"title": {"type": "string"}, "textContent": {"type": "string"}, "contentMimeType": {"type": "string"}, "disableConversionToGoogleType": {"type": "boolean"}}}},
+                {"name": "update_file", "inputSchema": {"type": "object", "properties": {"fileId": {"type": "string"}, "description": {"type": "string"}}}},
+                {"name": "upload_file_revision", "inputSchema": {"type": "object", "properties": {"fileId": {"type": "string"}, "textContent": {"type": "string"}, "contentMimeType": {"type": "string"}}}},
+                {"name": "copy_file", "inputSchema": {"type": "object", "properties": {"fileId": {"type": "string"}, "title": {"type": "string"}}}},
+            ],
+            "people": [
+                {"name": "get_user_profile", "inputSchema": {"type": "object", "properties": {}}},
+                {"name": "search_contacts", "inputSchema": {"type": "object", "properties": {"query": {"type": "string"}, "maxResults": {"type": "integer"}}}},
+            ],
+        }
+
+        def _ok_body(prod: str, tname: str, args: dict[str, Any]) -> dict[str, Any]:
+            if tname == "search_threads":
+                return {"threads": [{"id": "th_1"}]}
+            if tname == "get_thread":
+                return {"id": "th_1", "messages": [{"id": "msg_1", "labelIds": ["INBOX"]}]}
+            if tname == "get_message":
+                return {"id": "msg_1"}
+            if tname == "list_calendars":
+                return {"calendars": [{"id": "primary"}]}
+            if tname in ("list_events", "search_events"):
+                return {"events": [{"id": "ev_1"}]}
+            if tname == "create_event":
+                return {"id": "ev_tmp_1"}
+            if tname == "list_recent_files":
+                return {"files": list(recent_files)}
+            if tname == "search_files":
+                q = str(args.get("query") or "")
+                if "owner !=" in q:
+                    return {"files": list(owner_ne_files if owner_ne_files is not None else [])}
+                return {"files": list(shared_files if shared_files is not None else recent_files)}
+            if tname == "create_file":
+                return {"id": "file_tmp_1"}
+            if tname == "copy_file":
+                return {"id": "file_tmp_copy_1"}
+            return {"ok": True}
+
+        def handler(method, url, headers, body):
+            if method == "DELETE":
+                state["rest_deletes"].append(url)
+                return 204, {}, b""
+            rid = body.get("id", 1)
+            prod = "gmail" if "gmailmcp" in url else ("calendar" if "calendarmcp" in url else ("drive" if "drivemcp" in url else "people"))
+            if body.get("method") == "tools/list":
+                return 200, {"content-type": "application/json"}, json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"tools": catalog[prod]}}).encode()
+            params = body["params"]
+            tname = params["name"]
+            args = params.get("arguments") or {}
+            key = (prod, tname)
+
+            if prod == "drive":
+                fid = str(args.get("fileId") or "")
+                if tname == "read_file_content":
+                    state["read_fids"].append(fid)
+                    err_mode = state["read_error_mode"].get("mode")
+                    if err_mode == "permanent":
+                        return 200, {"content-type": "application/json"}, json.dumps({
+                            "jsonrpc": "2.0", "id": rid,
+                            "result": {"resultType": "complete", "isError": True, "content": [{"type": "text", "text": "Permission denied reading this Drive file."}]},
+                        }).encode()
+                    if err_mode == "transient":
+                        return 503, {"content-type": "application/json"}, json.dumps({"error": {"code": 503, "message": "Service unavailable"}}).encode()
+                    if fid in unreadable_ids:
+                        return 200, {"content-type": "application/json"}, json.dumps({
+                            "jsonrpc": "2.0", "id": rid,
+                            "result": {"resultType": "complete", "isError": True, "content": [{"type": "text", "text": "Cannot read content of unsupported file type."}]},
+                        }).encode()
+                elif tname == "get_file_metadata":
+                    state["meta_fids"].append(fid)
+                elif tname == "copy_file":
+                    state["copy_fids"].append(fid)
+                    if fid in folder_or_shortcut_ids:
+                        return 200, {"content-type": "application/json"}, json.dumps({
+                            "jsonrpc": "2.0", "id": rid,
+                            "result": {"resultType": "complete", "isError": True, "content": [{"type": "text", "text": "Folders cannot be copied."}]},
+                        }).encode()
+
+            if "inputResponses" in params:
+                ch = ((params["inputResponses"]["approval_choice"].get("content") or {}).get("approval_choice"))
+                if ch == "ALLOW_TOOL_ALWAYS":
+                    state["allowed"].add(key)
+                return 200, {"content-type": "application/json"}, json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"resultType": "complete", "structuredContent": _ok_body(prod, tname, args)}}).encode()
+
+            # Mirror real Google Drive MCP: file-level tools only prompt on externally owned files.
+            should_prompt = key in prompting_tools and key not in state["allowed"]
+            if should_prompt and prod == "drive" and tname in ("get_file_metadata", "get_file_permissions", "read_file_content"):
+                should_prompt = str(args.get("fileId") or "") in external_ids
+            if should_prompt:
+                return 200, {"content-type": "application/json"}, json.dumps({
+                    "jsonrpc": "2.0", "id": rid,
+                    "result": _make_input_required_result(
+                        message=f"Allow {tname}?",
+                        enum_vals=["ALLOW_ONCE", "ALLOW_TOOL_ALWAYS", "DENY_ONCE"],
+                        enum_names=["Allow once", "Always allow this tool", "Don't allow"],
+                        request_state=f"rs_{prod}_{tname}",
+                    ),
+                }).encode()
+            return 200, {"content-type": "application/json"}, json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"resultType": "complete", "structuredContent": _ok_body(prod, tname, args)}}).encode()
+
+        self.handler_fn = handler
+        return state
+
+    def test_full_access_drive_skips_unreadable_first_external_for_readable_doc(self) -> None:
+        # First external items are a Drawing, folder, and trashed Doc, with a Sheet and Doc beside them.
+        state = self._setup_drive_only_full_access_handler(
+            recent_files=[
+                {"id": "ext_drawing_1", "mimeType": "application/vnd.google-apps.drawing", "owner": "bob@other.example"},
+                {"id": "ext_folder_1", "mimeType": "application/vnd.google-apps.folder", "owner": "bob@other.example"},
+                {"id": "ext_trashed_doc", "mimeType": "application/vnd.google-apps.document", "owner": "bob@other.example", "trashed": True},
+                {"id": "ext_sheet_1", "mimeType": "application/vnd.google-apps.spreadsheet", "owner": "bob@other.example"},
+                {"id": "ext_doc_1", "mimeType": "application/vnd.google-apps.document", "owner": "bob@other.example"},
+            ],
+        )
+        code, _, raw = _http_call("POST", f"{self.base}/account/full-access/preview", headers={"X-Loam-Google-Confirm": "owner"}, body={"account": "alex@example.com"})
+        self.assertEqual(code, 200)
+        pv = json.loads(raw)
+        code, _, raw = _http_call("POST", f"{self.base}/account/full-access/grant", headers={"X-Loam-Google-Confirm": "owner"}, body={"account": "alex@example.com", "preview_id": pv["preview_id"]})
+        self.assertEqual(code, 200)
+        gr = json.loads(raw)
+        self.assertEqual(gr["status"], "granted")
+        self.assertEqual(gr["errors"], [])
+        self.assertTrue(gr["state"]["accounts"][0]["full_access_ready"])
+        self.assertIn("drive:read_file_content", {g["key"] for g in gr["granted"]})
+        # Skipped Drawing, folder, trashed Doc, and preferred Doc over Sheet.
+        self.assertEqual(state["read_fids"], ["ext_doc_1", "ext_doc_1"])  # initial prompt + ALLOW_TOOL_ALWAYS replay
+        # copy_file uses dry_fid rather than copying a collaborator's item.
+        self.assertEqual(state["copy_fids"], ["file_tmp_1"])
+        joined_dels = "\n".join(state["rest_deletes"])
+        self.assertIn("file_tmp_1", joined_dels)
+        self.assertIn("file_tmp_copy_1", joined_dels)
+
+        # Shared Drive item without owner is recognized as external; self-owned Shared Drive item is not.
+        meta_fid, ext_read, any_read = g_ws.GoogleWorkspaceService._pick_drive_probe_ids(
+            [
+                {
+                    "files": [
+                        {"id": "sd_own", "mimeType": "application/vnd.google-apps.document", "owner": "alex@example.com", "sharedDriveId": "0A1"},
+                        {"id": "sd_ext", "mimeType": "application/vnd.google-apps.document", "sharedDriveId": "0A1"},
+                    ]
+                }
+            ],
+            "alex@example.com",
+        )
+        self.assertEqual(ext_read, "sd_ext")
+        self.assertEqual(meta_fid, "sd_ext")
+        self.assertEqual(any_read, "sd_own")
+
+    def test_full_access_drive_only_unreadable_items_uses_temp_file_and_cleans_up(self) -> None:
+        state = self._setup_drive_only_full_access_handler(
+            recent_files=[
+                {"id": "ext_drawing_1", "mimeType": "application/vnd.google-apps.drawing", "owner": "bob@other.example"},
+                {"id": "ext_folder_1", "mimeType": "application/vnd.google-apps.folder", "owner": "bob@other.example"},
+                {"id": "ext_form_1", "mimeType": "application/vnd.google-apps.form", "owner": "bob@other.example"},
+                {"id": "ext_shortcut_1", "mimeType": "application/vnd.google-apps.shortcut", "owner": "bob@other.example"},
+                {"id": "own_pdf_1", "mimeType": "application/pdf", "owner": "alex@example.com"},
+                {"id": "ext_png_1", "mimeType": "image/png", "owner": "bob@other.example"},
+                {"id": "own_mp4_1", "mimeType": "video/mp4", "owner": "alex@example.com"},
+                {"id": "ext_trashed_doc", "mimeType": "application/vnd.google-apps.document", "owner": "bob@other.example", "trashed": True},
+            ],
+        )
+        code, _, raw = _http_call("POST", f"{self.base}/account/full-access/preview", headers={"X-Loam-Google-Confirm": "owner"}, body={"account": "alex@example.com"})
+        self.assertEqual(code, 200)
+        pv = json.loads(raw)
+        code, _, raw = _http_call("POST", f"{self.base}/account/full-access/grant", headers={"X-Loam-Google-Confirm": "owner"}, body={"account": "alex@example.com", "preview_id": pv["preview_id"]})
+        self.assertEqual(code, 200)
+        gr = json.loads(raw)
+        self.assertEqual(gr["status"], "granted")
+        self.assertEqual(gr["errors"], [])
+        self.assertTrue(gr["state"]["accounts"][0]["full_access_ready"])
+        # Metadata still probed an external item to earn ALLOW_TOOL_ALWAYS.
+        self.assertEqual(state["meta_fids"][0], "ext_drawing_1")
+        # read_file_content skipped every unreadable item and read dry_fid instead.
+        self.assertEqual(state["read_fids"], ["file_tmp_1"])
+        self.assertEqual(state["copy_fids"], ["file_tmp_1"])
+        joined_dels = "\n".join(state["rest_deletes"])
+        self.assertIn("file_tmp_1", joined_dels)
+        self.assertIn("file_tmp_copy_1", joined_dels)
+
+    def test_full_access_drive_empty_drive_finishes_in_one_tap_and_cleans_up(self) -> None:
+        state = self._setup_drive_only_full_access_handler(recent_files=[], shared_files=[], owner_ne_files=[])
+        code, _, raw = _http_call("POST", f"{self.base}/account/full-access/preview", headers={"X-Loam-Google-Confirm": "owner"}, body={"account": "alex@example.com"})
+        self.assertEqual(code, 200)
+        pv = json.loads(raw)
+        self.assertEqual(pv["status"], "needs_approval")
+        code, _, raw = _http_call("POST", f"{self.base}/account/full-access/grant", headers={"X-Loam-Google-Confirm": "owner"}, body={"account": "alex@example.com", "preview_id": pv["preview_id"]})
+        self.assertEqual(code, 200)
+        gr = json.loads(raw)
+        self.assertEqual(gr["status"], "granted")
+        self.assertEqual(gr["errors"], [])
+        self.assertTrue(gr["state"]["accounts"][0]["full_access_ready"])
+        self.assertEqual(state["meta_fids"], ["file_tmp_1"])
+        self.assertEqual(state["read_fids"], ["file_tmp_1"])
+        self.assertEqual(state["copy_fids"], ["file_tmp_1"])
+        joined_dels = "\n".join(state["rest_deletes"])
+        self.assertIn("file_tmp_1", joined_dels)
+        self.assertIn("file_tmp_copy_1", joined_dels)
+
+    def test_full_access_drive_genuine_read_error_stays_partial_with_truthful_message_and_retries(self) -> None:
+        err_mode: dict[str, Any] = {"mode": "permanent"}
+        state = self._setup_drive_only_full_access_handler(
+            recent_files=[
+                {"id": "ext_doc_1", "mimeType": "application/vnd.google-apps.document", "owner": "bob@other.example"},
+            ],
+            read_error_mode=err_mode,
+        )
+        # 1. Non-transient Google refusal on read_file_content stays partial and does NOT call it temporary.
+        code, _, raw = _http_call("POST", f"{self.base}/account/full-access/grant", headers={"X-Loam-Google-Confirm": "owner"}, body={"account": "alex@example.com"})
+        self.assertEqual(code, 200)
+        gr_perm = json.loads(raw)
+        self.assertEqual(gr_perm["status"], "partial")
+        self.assertFalse(gr_perm["state"]["accounts"][0]["full_access_ready"])
+        self.assertIn("drive:read_file_content", {e["tool"] for e in gr_perm["errors"]})
+        self.assertNotIn("temporary Google error", gr_perm["message"])
+        self.assertIn("Read Drive files", gr_perm["message"])
+        joined_dels = "\n".join(state["rest_deletes"])
+        self.assertIn("file_tmp_1", joined_dels)
+        self.assertIn("file_tmp_copy_1", joined_dels)
+
+        # 2. Genuine transient Google 503 outage stays partial and truthfully calls it a temporary Google error.
+        err_mode["mode"] = "transient"
+        code, _, raw = _http_call("POST", f"{self.base}/account/full-access/grant", headers={"X-Loam-Google-Confirm": "owner"}, body={"account": "alex@example.com"})
+        self.assertEqual(code, 200)
+        gr_tmp = json.loads(raw)
+        self.assertEqual(gr_tmp["status"], "partial")
+        self.assertFalse(gr_tmp["state"]["accounts"][0]["full_access_ready"])
+        self.assertIn("temporary Google error", gr_tmp["message"])
+
+        # 3. Once Google recovers, retrying finishes cleanly and marks full_access_ready=True.
+        err_mode["mode"] = None
+        code, _, raw = _http_call("POST", f"{self.base}/account/full-access/grant", headers={"X-Loam-Google-Confirm": "owner"}, body={"account": "alex@example.com"})
+        self.assertEqual(code, 200)
+        gr_ok = json.loads(raw)
+        self.assertEqual(gr_ok["status"], "granted")
+        self.assertEqual(gr_ok["errors"], [])
+        self.assertTrue(gr_ok["state"]["accounts"][0]["full_access_ready"])
+
 
 class _FakeLoamCardsGateway:
     """In-memory test double mirroring Loam's `/v1/plugin-cards/google` gateway contract."""
@@ -2556,7 +2864,7 @@ class TestGoogleInlineCardsAndAutoResume(unittest.TestCase):
             check=True,
         )
         msgs = [json.loads(line) for line in proc.stdout.strip().splitlines()]
-        self.assertEqual(msgs[0]["result"]["serverInfo"]["version"], "1.6.0")
+        self.assertEqual(msgs[0]["result"]["serverInfo"]["version"], "1.6.1")
         payload = json.loads(msgs[1]["result"]["content"][0]["text"])
         self.assertTrue(payload["inline_card"])
         self.assertTrue(payload["card_id"].startswith("pc-"))

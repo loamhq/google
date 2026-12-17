@@ -1,7 +1,7 @@
 ---
 id: google
 name: Google
-version: 1.6.0
+version: 1.6.1
 author: Loam HQ
 api: 0
 kind: [extension]

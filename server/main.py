@@ -186,7 +186,7 @@ def make_google_server(
             path, _, query = self.path.partition("?")
             clean = path.rstrip("/") or "/"
             if clean == "/health":
-                self._send_json(200, {"ok": True, "service": "loam-google", "version": "1.6.0"})
+                self._send_json(200, {"ok": True, "service": "loam-google", "version": "1.6.1"})
                 return
             if clean == "/service/status":
                 if not self._is_loopback_only():

@@ -568,7 +568,7 @@ def handle_message(msg: dict[str, Any]) -> None:
                 "result": {
                     "protocolVersion": proto,
                     "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "loam-google", "version": "1.6.0"},
+                    "serverInfo": {"name": "loam-google", "version": "1.6.1"},
                 },
             }
         )

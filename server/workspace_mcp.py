@@ -201,6 +201,37 @@ SAFE_RETRY_UPSTREAM_TOOLS = frozenset(
     }
 )
 
+# Drive MIME types `read_file_content` can read (folders, Drawings, Forms,
+# shortcuts, PDFs, images, and videos fail deterministically).
+DRIVE_PREFERRED_READ_MIMES: frozenset[str] = frozenset(
+    {
+        "application/vnd.google-apps.document",
+        "text/plain",
+        "text/markdown",
+    }
+)
+DRIVE_READABLE_MIMES: frozenset[str] = DRIVE_PREFERRED_READ_MIMES | frozenset(
+    {
+        "application/vnd.google-apps.spreadsheet",
+        "application/vnd.google-apps.presentation",
+        "application/json",
+        "application/xml",
+    }
+)
+# Error codes during full-access checks that are genuinely transient/retryable.
+TRANSIENT_FULL_ACCESS_ERROR_CODES: frozenset[str] = frozenset(
+    {
+        "service_unavailable",
+        "google_unreachable",
+        "quota_throttled",
+        "invalid_mcp_response",
+        "http_500",
+        "http_502",
+        "http_503",
+        "http_504",
+    }
+)
+
 SETUP_STEP_DEFINITIONS: tuple[dict[str, str], ...] = (
     {
         "key": "gmail:search_threads",
@@ -4060,40 +4091,77 @@ class GoogleWorkspaceService:
         return None
 
     @staticmethod
-    def _extract_drive_file_ids(result: Any, owner_email_low: str) -> tuple[str | None, str | None]:
-        """Return `(external_file_id, any_file_id)` from a Drive MCP file list/search result."""
-        if not isinstance(result, dict):
-            return None, None
-        files = result.get("files") if isinstance(result.get("files"), list) else []
-        ext_fid: str | None = None
-        any_fid: str | None = None
-        for item in files:
-            if not isinstance(item, dict):
+    def _is_drive_item_external(item: dict[str, Any], owner_email_low: str) -> bool:
+        """Return True if a Drive list/search item is externally owned or in a Shared Drive."""
+        ext_state = str(item.get("externalityState") or "").upper()
+        if ext_state in ("OWNED_EXTERNALLY", "CREATOR_EXTERNAL", "SHARED_EXTERNALLY"):
+            return True
+        owner_str = str(item.get("owner") or "").strip().lower()
+        if owner_str and owner_email_low and owner_str != owner_email_low:
+            return True
+        own_explicit = bool(owner_str and owner_email_low and owner_str == owner_email_low)
+        owners = item.get("owners")
+        if isinstance(owners, list):
+            for o in owners:
+                oem = (o.get("emailAddress") if isinstance(o, dict) else str(o or "")).strip().lower()
+                if oem and owner_email_low:
+                    if oem != owner_email_low:
+                        return True
+                    own_explicit = True
+        return bool((item.get("sharedDriveId") or item.get("sharedWithMeTime")) and not own_explicit)
+
+    @staticmethod
+    def _is_drive_mime_readable(mime_type: str) -> bool:
+        """Return True if Drive MCP `read_file_content` can read this MIME type (empty = omitted)."""
+        mt = (mime_type or "").strip().lower()
+        return (not mt) or mt in DRIVE_READABLE_MIMES or mt.startswith("text/")
+
+    @classmethod
+    def _pick_drive_probe_ids(
+        cls,
+        results: list[Any],
+        owner_email_low: str,
+    ) -> tuple[str | None, str | None, str | None]:
+        """Return `(meta_fid, ext_read_fid, any_read_fid)` from Drive list/search results.
+
+        Google Drive MCP only prompts `ALLOW_TOOL_ALWAYS` on externally owned files
+        (own files return OK without prompting), so `ext_read_fid` prefers an externally
+        owned readable file (Docs / plain text / Markdown first) while skipping trashed
+        items and unreadable types (folders, Drawings, Forms, shortcuts, PDFs, media).
+        """
+        ext_meta: str | None = None
+        any_meta: str | None = None
+        ext_read: str | None = None
+        ext_read_pref = False
+        any_read: str | None = None
+        any_read_pref = False
+        for result in results:
+            if not isinstance(result, dict):
                 continue
-            fid = str(item.get("id") or item.get("fileId") or "").strip()
-            if not fid:
-                continue
-            if not any_fid:
-                any_fid = fid
-            ext_state = str(item.get("externalityState") or "").upper()
-            if ext_state in ("OWNED_EXTERNALLY", "CREATOR_EXTERNAL", "SHARED_EXTERNALLY"):
-                if not ext_fid:
-                    ext_fid = fid
-                continue
-            is_ext = False
-            owner_str = str(item.get("owner") or "").strip().lower()
-            if owner_str and owner_email_low and owner_str != owner_email_low:
-                is_ext = True
-            owners = item.get("owners")
-            if isinstance(owners, list):
-                for o in owners:
-                    oem = (o.get("emailAddress") if isinstance(o, dict) else str(o or "")).strip().lower()
-                    if oem and owner_email_low and oem != owner_email_low:
-                        is_ext = True
-                        break
-            if is_ext and not ext_fid:
-                ext_fid = fid
-        return ext_fid, any_fid
+            files = result.get("files") if isinstance(result.get("files"), list) else []
+            for item in files:
+                if not isinstance(item, dict) or item.get("trashed") is True:
+                    continue
+                fid = str(item.get("id") or item.get("fileId") or "").strip()
+                if not fid:
+                    continue
+                mime = str(item.get("mimeType") or "").strip().lower()
+                is_ext = cls._is_drive_item_external(item, owner_email_low)
+                if not any_meta:
+                    any_meta = fid
+                if is_ext and not ext_meta:
+                    ext_meta = fid
+                if cls._is_drive_mime_readable(mime):
+                    pref = mime in DRIVE_PREFERRED_READ_MIMES
+                    if is_ext:
+                        if not ext_read or (not ext_read_pref and pref):
+                            ext_read = fid
+                            ext_read_pref = pref
+                    elif not any_read or (not any_read_pref and pref):
+                        any_read = fid
+                        any_read_pref = pref
+        meta_fid = ext_read or ext_meta or any_read or any_meta
+        return meta_fid, ext_read, any_read
 
     @staticmethod
     def _extract_calendar_event_ids(result: Any, owner_email_low: str) -> tuple[str | None, str | None]:
@@ -4816,32 +4884,52 @@ class GoogleWorkspaceService:
                         )
 
         elif prod == "drive":
-            ext_fid: str | None = None
-            any_fid: str | None = None
+            drive_results: list[Any] = []
             st_lr, res_lr = _invoke("list_recent_files", {"max_results": 50}, access_kind="read")
             if st_lr in ("ok", "granted"):
-                ext_fid, any_fid = self._extract_drive_file_ids(res_lr, owner_low)
+                drive_results.append(res_lr)
 
             st_sf, res_sf = _invoke("search_files", {"query": "sharedWithMe = true", "max_results": 20}, access_kind="read")
             if st_sf in ("ok", "granted"):
-                e2, a2 = self._extract_drive_file_ids(res_sf, owner_low)
-                ext_fid = ext_fid or e2
-                any_fid = any_fid or a2
-                if not ext_fid:
+                drive_results.append(res_sf)
+                _, ext_read_so_far, _ = self._pick_drive_probe_ids(drive_results, owner_low)
+                if not ext_read_so_far:
                     st_sf2, res_sf2 = _invoke("search_files", {"query": "owner != 'me'", "max_results": 20}, access_kind="read", record_ok=False)
                     if st_sf2 in ("ok", "granted"):
-                        e3, a3 = self._extract_drive_file_ids(res_sf2, owner_low)
-                        ext_fid = ext_fid or e3
-                        any_fid = any_fid or a3
+                        drive_results.append(res_sf2)
 
-            target_fid = ext_fid or any_fid
-            for rtool in ("get_file_metadata", "get_file_permissions", "read_file_content"):
-                if target_fid:
-                    _invoke(rtool, {"file_id": target_fid}, access_kind="read")
-                elif mode == "preview" and (st_lr == "prompt" or st_sf == "prompt"):
-                    _add_follow_up(rtool, "read")
+            meta_fid, ext_read_fid, any_read_fid = self._pick_drive_probe_ids(drive_results, owner_low)
+
+            meta_probed = False
+            if meta_fid:
+                _invoke("get_file_metadata", {"file_id": meta_fid}, access_kind="read")
+                _invoke("get_file_permissions", {"file_id": meta_fid}, access_kind="read")
+                meta_probed = True
+            elif mode == "preview":
+                if st_lr == "prompt" or st_sf == "prompt":
+                    _add_follow_up("get_file_metadata", "read")
+                    _add_follow_up("get_file_permissions", "read")
+                elif "create_file" in available:
+                    _add_follow_up("get_file_metadata", "read", reason="dry_write")
+                    _add_follow_up("get_file_permissions", "read", reason="dry_write")
                 else:
-                    _add_no_sample(rtool, "read")
+                    _add_no_sample("get_file_metadata", "read")
+                    _add_no_sample("get_file_permissions", "read")
+
+            read_probed = False
+            if ext_read_fid:
+                _invoke("read_file_content", {"file_id": ext_read_fid}, access_kind="read")
+                read_probed = True
+            elif mode == "preview":
+                if st_lr == "prompt" or st_sf == "prompt":
+                    _add_follow_up("read_file_content", "read")
+                elif "create_file" in available:
+                    _add_follow_up("read_file_content", "read", reason="dry_write")
+                elif any_read_fid:
+                    _invoke("read_file_content", {"file_id": any_read_fid}, access_kind="read")
+                    read_probed = True
+                else:
+                    _add_no_sample("read_file_content", "read")
 
             drive_write_tools = ("create_file", "update_file", "upload_file_revision", "copy_file")
             if mode == "preview":
@@ -4864,6 +4952,19 @@ class GoogleWorkspaceService:
                         )
                         if st_cf in ("ok", "granted"):
                             dry_fid = self._extract_created_id(res_cf)
+                    if not meta_probed:
+                        if dry_fid:
+                            _invoke("get_file_metadata", {"file_id": dry_fid}, access_kind="read")
+                            _invoke("get_file_permissions", {"file_id": dry_fid}, access_kind="read")
+                        else:
+                            _add_no_sample("get_file_metadata", "read")
+                            _add_no_sample("get_file_permissions", "read")
+                    if not read_probed:
+                        fallback_read_fid = dry_fid or any_read_fid
+                        if fallback_read_fid:
+                            _invoke("read_file_content", {"file_id": fallback_read_fid}, access_kind="read")
+                        else:
+                            _add_no_sample("read_file_content", "read")
                     if dry_fid:
                         _invoke("update_file", {"file_id": dry_fid, "description": "Temporary check"}, access_kind="write")
                         _invoke(
@@ -4875,19 +4976,17 @@ class GoogleWorkspaceService:
                             },
                             access_kind="write",
                         )
+                        if "copy_file" in available:
+                            st_cp, res_cp = _invoke(
+                                "copy_file",
+                                {"file_id": dry_fid, "title": f"loam-setup-copy-{secrets.token_hex(3)}"},
+                                access_kind="write",
+                            )
+                            if st_cp in ("ok", "granted"):
+                                copy_fid = self._extract_created_id(res_cp)
                     else:
                         _add_no_sample("update_file", "write")
                         _add_no_sample("upload_file_revision", "write")
-                    copy_src = ext_fid or dry_fid
-                    if copy_src and "copy_file" in available:
-                        st_cp, res_cp = _invoke(
-                            "copy_file",
-                            {"file_id": copy_src, "title": f"loam-setup-copy-{secrets.token_hex(3)}"},
-                            access_kind="write",
-                        )
-                        if st_cp in ("ok", "granted"):
-                            copy_fid = self._extract_created_id(res_cp)
-                    elif "copy_file" in available:
                         _add_no_sample("copy_file", "write")
                 finally:
                     for del_id, kind in ((copy_fid, "drive_file_copy"), (dry_fid, "drive_file")):
@@ -5134,10 +5233,11 @@ class GoogleWorkspaceService:
         allowed_keys = [a["key"] for a in already_allowed]
         no_always_keys = [n["key"] for n in no_always_choice]
         no_sample_keys = [n["key"] for n in no_sample]
-        error_core_keys = {
-            e["tool"] for e in errors
-            if isinstance(e, dict) and e.get("tool") in FULL_ACCESS_CORE_TOOLS
-        }
+        core_errors_by_tool: dict[str, dict[str, Any]] = {}
+        for e in errors:
+            if isinstance(e, dict) and e.get("tool") in FULL_ACCESS_CORE_TOOLS:
+                core_errors_by_tool[str(e["tool"])] = e
+        error_core_keys = set(core_errors_by_tool.keys())
         # Any core tool absent from a checked product's `tools/list` counts as deferred/not-applicable.
         missing_core_keys = [
             ck for ck in FULL_ACCESS_CORE_TOOLS
@@ -5215,8 +5315,34 @@ class GoogleWorkspaceService:
                 parts.append(f"Cleared {total_cleared} waiting {'request' if total_cleared == 1 else 'requests'}.")
             if no_always_keys:
                 parts.append(f"{len(no_always_keys)} {'action' if len(no_always_keys) == 1 else 'actions'} stay per-call under Google policy.")
-            if error_core_keys:
-                parts.append(f"{len(error_core_keys)} {'check' if len(error_core_keys) == 1 else 'checks'} hit a temporary Google error — try again any time.")
+            if core_errors_by_tool:
+                transient_errs = [
+                    e for e in core_errors_by_tool.values()
+                    if e.get("code") in TRANSIENT_FULL_ACCESS_ERROR_CODES
+                ]
+                permanent_errs = [
+                    e for e in core_errors_by_tool.values()
+                    if e.get("code") not in TRANSIENT_FULL_ACCESS_ERROR_CODES
+                ]
+                if len(permanent_errs) == 1:
+                    perr = permanent_errs[0]
+                    plbl = str(perr.get("label") or "a check").strip()
+                    pcode = str(perr.get("code") or "")
+                    if pcode == "api_disabled":
+                        parts.append(f"Google refused “{plbl}” because its API is disabled.")
+                    elif pcode == "dlp_restricted":
+                        parts.append(f"Google blocked “{plbl}” under a Workspace DLP or grounding policy.")
+                    else:
+                        parts.append(f"Google returned an error for “{plbl}” — check permissions or details below.")
+                elif len(permanent_errs) > 1:
+                    plbls = ", ".join(str(e.get("label") or "").strip() for e in permanent_errs if e.get("label"))
+                    if plbls:
+                        parts.append(f"Google returned errors for {len(permanent_errs)} checks ({plbls}).")
+                    else:
+                        parts.append(f"Google returned errors for {len(permanent_errs)} checks.")
+                if transient_errs:
+                    tn = len(transient_errs)
+                    parts.append(f"{tn} {'check' if tn == 1 else 'checks'} hit a temporary Google error — try again any time.")
             msg = " ".join(parts)
         elif granted_keys:
             status = "granted"
